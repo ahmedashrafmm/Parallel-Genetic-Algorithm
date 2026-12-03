@@ -1,4 +1,3 @@
-[README.md](https://github.com/user-attachments/files/30081149/README.md)
 # Hybrid Parallel Genetic Algorithm for the Traveling Salesman Problem
 
 A hybrid **MPI + OpenMP** implementation of a Genetic Algorithm (GA) for solving the Traveling Salesman Problem (TSP), built as a project for a Parallel and Distributed Systems course. The project combines an **island-model** distributed GA (MPI, inter-node) with **multithreaded fitness evaluation** (OpenMP, intra-node) to make large-scale TSP instances tractable and to study the scalability of hybrid parallel metaheuristics.
@@ -18,7 +17,7 @@ A hybrid **MPI + OpenMP** implementation of a Genetic Algorithm (GA) for solving
 - [Performance Analysis](#performance-analysis)
 - [Bottlenecks & Proposed Optimizations](#bottlenecks--proposed-optimizations)
 - [Future Work](#future-work)
-- [Repository Status](#repository-status)
+- [Build & Run](#build--run)
 - [Team](#team)
 - [License](#license)
 
@@ -116,11 +115,41 @@ Two standard metrics are used to quantify parallel performance:
 - **Adaptive parameters:** implement dynamic mutation and crossover rates to improve convergence.
 - **Advanced migration models:** test asynchronous migration strategies to further reduce MPI communication overhead.
 
-## Repository Status
+## Build & Run
 
-> ⚠️ This repository currently contains only the project's [`Presentation.pdf`](./Presentation.pdf), which documents the design, methodology, and performance results summarized in this README. Source code (the sequential baseline and the hybrid MPI+OpenMP implementation) is not yet published here.
->
-> If/when the implementation is added, a typical build on Windows uses **MSYS2** with the **MS-MPI** toolchain (`mpicc`/`mpicxx` with `-fopenmp`), or on Linux, an MPI implementation such as **OpenMPI**/**MPICH** combined with GCC's OpenMP support. This section should be updated with exact build/run commands once source files are committed.
+### Repository structure
+
+| File | Description |
+|---|---|
+| [`sequential.cpp`](./sequential.cpp) | Single-threaded GA baseline used to measure speedup |
+| [`hybrid_mpi_openmp.cpp`](./hybrid_mpi_openmp.cpp) | Hybrid MPI (island model + migration) + OpenMP (parallel fitness evaluation) GA |
+| [`Presentation.pdf`](./Presentation.pdf) | Design, methodology and performance results |
+
+Default parameters (set as constants at the top of each file): **200 cities**, population **4000**, **1000 generations**, tournament size 5, migration every 50 generations.
+
+### Requirements
+
+- A C++ compiler with OpenMP support (GCC / MinGW-w64)
+- An MPI implementation: **MS-MPI** on Windows (e.g. via MSYS2), or **OpenMPI** / **MPICH** on Linux
+
+### Sequential baseline
+
+```bash
+g++ -O2 -std=c++17 sequential.cpp -o sequential
+./sequential
+```
+
+### Hybrid MPI + OpenMP
+
+```bash
+mpicxx -O2 -std=c++17 -fopenmp hybrid_mpi_openmp.cpp -o hybrid_mpi_openmp
+
+# e.g. 4 MPI islands, 4 OpenMP threads each
+export OMP_NUM_THREADS=4
+mpirun -np 4 ./hybrid_mpi_openmp
+```
+
+On Windows with MS-MPI, run with `mpiexec -n 4 hybrid_mpi_openmp.exe` (set `OMP_NUM_THREADS` first).
 
 ## Team
 

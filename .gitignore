@@ -1,0 +1,11 @@
+# Compiled binaries
+*.exe
+*.out
+*.o
+*.obj
+sequential
+hybrid_mpi_openmp
+
+# Editor settings
+.vscode/
+.idea/
