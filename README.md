@@ -13,7 +13,7 @@ A hybrid **MPI + OpenMP** implementation of a Genetic Algorithm (GA) for solving
 - [Genetic Algorithm Design](#genetic-algorithm-design)
 - [Parallel Architecture](#parallel-architecture)
   - [Level 1 — MPI Island Model](#level-1--mpi-island-model)
-  - [Level 2 — OpenMP Fitness Evaluation](#level-2--openmp-fitness-evaluation)
+  - [Level 2 — OpenMP Threads](#level-2--openmp-threads)
 - [Performance Analysis](#performance-analysis)
 - [Bottlenecks & Proposed Optimizations](#bottlenecks--proposed-optimizations)
 - [Future Work](#future-work)
@@ -75,22 +75,26 @@ The project uses a **two-level hybrid parallelism strategy** to maximize hardwar
 
 - **Inter-node** parallelism. The total population is partitioned into independent **islands** (sub-populations), one per MPI process/rank.
 - Each MPI process evolves its local island **concurrently** and independently.
-- **Migration:** islands periodically exchange their best individuals via `MPI_Send`/`MPI_Recv`, preventing premature convergence and maintaining genetic diversity across the global population.
+- **Migration:** the islands form a ring. Every 50 generations each one sends a copy of its best route to the next island with `MPI_Sendrecv`, where it replaces the worst route. This spreads good solutions without making every island the same.
+- **Final result:** `MPI_Allreduce` with `MPI_MINLOC` finds the island with the shortest route, so the reported answer is the best of all islands.
 - Migration frequency and volume are **tunable** parameters that trade off search quality against communication overhead.
 
-### Level 2 — OpenMP Fitness Evaluation
+### Level 2 — OpenMP Threads
 
 - **Intra-node** (shared-memory) parallelism. Within each MPI process, multiple OpenMP threads accelerate fitness evaluation and genetic operators.
 - Fitness evaluation — computing the total route distance for thousands of chromosomes — is the most computationally expensive phase of the GA, making it the primary target for thread-level parallelism:
 
-```c
-#pragma omp parallel for
-for (int i = 0; i < pop_size; i++) {
-    pop[i].fitness = calc_dist(pop[i]);
+```cpp
+#pragma omp parallel
+{
+    mt19937& rng = rngs[omp_get_thread_num()];
+    #pragma omp for schedule(static)
+    for (int i = 1; i < islandSize; i++) breed(now, next, i, cities, rng);
 }
 ```
 
-- This eliminates idle cores within a node, accelerates crossover/mutation, and reduces the time spent per generation.
+- Selection, crossover, mutation and scoring all happen inside this loop. Each thread keeps its own random generator.
+- Routes live in one block of memory, and two populations are swapped each generation. Nothing is allocated or copied while the threads work, which is what used to limit the speedup.
 
 ## Performance Analysis
 
@@ -99,7 +103,25 @@ Two standard metrics are used to quantify parallel performance:
 - **Speedup:** `S = T_seq / T_par` — how much faster the parallel version is versus the sequential baseline (ideal speedup is linear).
 - **Efficiency:** `E = S / N` — the fraction of processing power usefully utilized across `N` processors (ideal efficiency is 1.0 / 100%).
 
-**Key observation:** the hybrid MPI + OpenMP model shows strong scalability — speedup increases as more processors are added, though efficiency drops slightly at higher processor counts due to inter-node communication overhead from MPI migration.
+### Measured results
+
+200 cities, population 4000, 1000 generations, on a laptop with an Intel Core i5-12450HX (8 cores: 4 fast, 4 efficient). Median of 2 rounds, compared with `sequential.cpp`, which runs the same algorithm code. Reproduce with `./benchmark.sh`.
+
+| Islands x threads | Workers | Time (s) | Speedup | Efficiency | Best distance |
+|---|---|---|---|---|---|
+| Sequential | 1 | 9.63 | 1.0x | 100% | 13638 |
+| 1 x 1 | 1 | 9.50 | 1.0x | 101% | 14115 |
+| 1 x 2 | 2 | 4.71 | 2.0x | 102% | 14018 |
+| 1 x 4 | 4 | 2.78 | 3.5x | 87% | 13521 |
+| 1 x 8 | 8 | 2.78 | 3.5x | 43% | 13159 |
+| 2 x 4 | 8 | 2.60 | 3.7x | 46% | 14108 |
+| 4 x 2 | 8 | 1.66 | 5.8x | 72% | 14487 |
+| 8 x 1 | 8 | 1.62 | **6.0x** | 74% | 15893 |
+
+- **Islands scale better than threads here.** Threads must wait for each other every generation, so the slower cores hold back the fast ones. Islands only meet every 50 generations.
+- **More islands gave longer routes.** Eight islands have only 500 routes each, so each one explores less. Four islands with two threads are a good balance: 5.8x faster, with a route about 6% longer than the sequential one.
+- Best distances come from a single seed per setup, so small differences between them are chance.
+- All runs used one machine. Runs across several machines have not been measured.
 
 ## Bottlenecks & Proposed Optimizations
 
@@ -121,11 +143,13 @@ Two standard metrics are used to quantify parallel performance:
 
 | File | Description |
 |---|---|
+| [`ga.hpp`](./ga.hpp) | The genetic algorithm itself, shared by both programs |
 | [`sequential.cpp`](./sequential.cpp) | Single-threaded GA baseline used to measure speedup |
 | [`hybrid_mpi_openmp.cpp`](./hybrid_mpi_openmp.cpp) | Hybrid MPI (island model + migration) + OpenMP (parallel fitness evaluation) GA |
+| [`benchmark.sh`](./benchmark.sh) | Runs every setup and prints the results table |
 | [`Presentation.pdf`](./Presentation.pdf) | Design, methodology and performance results |
 
-Default parameters (set as constants at the top of each file): **200 cities**, population **4000**, **1000 generations**, tournament size 5, migration every 50 generations.
+Default parameters (set as constants at the top of `ga.hpp`): **200 cities**, population **4000**, **1000 generations**, tournament size 5, migration every 50 generations.
 
 ### Requirements
 
@@ -149,7 +173,7 @@ export OMP_NUM_THREADS=4
 mpirun -np 4 ./hybrid_mpi_openmp
 ```
 
-On Windows with MS-MPI, run with `mpiexec -n 4 hybrid_mpi_openmp.exe` (set `OMP_NUM_THREADS` first).
+On Windows with MS-MPI, run with `mpiexec -n 4 hybrid_mpi_openmp.exe` (set `OMP_NUM_THREADS` first). Add the sequential time in seconds as an argument to print speedup and efficiency.
 
 ## Team
 

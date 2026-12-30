@@ -5,6 +5,7 @@
 *.obj
 sequential
 hybrid_mpi_openmp
+build/
 
 # Editor settings
 .vscode/

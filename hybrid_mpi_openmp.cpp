@@ -1,188 +1,99 @@
+// Hybrid genetic algorithm. Each MPI process is an island with its own share of the
+// population, and OpenMP threads breed that island's routes.
+#include <cstdlib>
 #include <iostream>
-#include <vector>
-#include <algorithm>
-#include <random>
-#include <cmath>
-#include <limits>
+#include <utility>
+
 #include <mpi.h>
 #include <omp.h>
 
+#include "ga.hpp"
+
 using namespace std;
 
-struct City { double x, y; };
-
-const int NUM_CITIES = 200;
-const int GLOBAL_POP_SIZE = 4000;
-const int GENERATIONS = 1000;
-const double MUTATION_RATE = 0.05;
-const int TOURNAMENT_SIZE = 5;
-const int MIGRATION_INTERVAL = 50;
-
-vector<City> cities;
-mt19937 rng;
-
-double distanceBetween(const City& a, const City& b) {
-    double dx = a.x - b.x, dy = a.y - b.y;
-    return sqrt(dx*dx + dy*dy);
+// Islands form a ring. Each one sends a copy of its best route to the next island, and the
+// route arriving from the previous island replaces its own worst route.
+void migrate(Population& pop, const vector<City>& cities, int rank, int size) {
+    int to = (rank + 1) % size, from = (rank + size - 1) % size;
+    vector<int> arriving(NUM_CITIES);
+    MPI_Sendrecv(pop.route(pop.best()), NUM_CITIES, MPI_INT, to, 0,
+                 arriving.data(), NUM_CITIES, MPI_INT, from, 0,
+                 MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    int w = pop.worst();
+    copy(arriving.begin(), arriving.end(), pop.route(w));
+    pop.distance[w] = routeDistance(cities, pop.route(w));
 }
 
-double routeDistance(const vector<int>& route) {
-    double total = 0.0;
-    for (int i = 0; i < NUM_CITIES - 1; i++)
-        total += distanceBetween(cities[route[i]], cities[route[i+1]]);
-    total += distanceBetween(cities[route[NUM_CITIES-1]], cities[route[0]]);
-    return total;
-}
-
-void generateCities() {
-    mt19937 cityRng(42);
-    uniform_real_distribution<double> dist(0.0, 1000.0);
-    cities.resize(NUM_CITIES);
-    for (int i = 0; i < NUM_CITIES; i++)
-        cities[i] = {dist(cityRng), dist(cityRng)};
-}
-
-vector<int> createRandomRoute() {
-    vector<int> route(NUM_CITIES);
-    for (int i = 0; i < NUM_CITIES; i++) route[i] = i;
-    shuffle(route.begin(), route.end(), rng);
-    return route;
-}
-
-vector<vector<int>> initializePopulation(int popSize) {
-    vector<vector<int>> population(popSize);
-    for (int i = 0; i < popSize; i++)
-        population[i] = createRandomRoute();
-    return population;
-}
-
-vector<double> evaluatePopulation(const vector<vector<int>>& population) {
-    int popSize = population.size();
-    vector<double> distances(popSize);
-    #pragma omp parallel for
-    for (int i = 0; i < popSize; i++)
-        distances[i] = routeDistance(population[i]);
-    return distances;
-}
-
-int tournamentSelection(const vector<double>& distances, mt19937& localRng) {
-    uniform_int_distribution<int> indexDist(0, distances.size() - 1);
-    int bestIndex = indexDist(localRng);
-    double bestDistance = distances[bestIndex];
-    for (int i = 1; i < TOURNAMENT_SIZE; i++) {
-        int candidate = indexDist(localRng);
-        if (distances[candidate] < bestDistance) {
-            bestIndex = candidate;
-            bestDistance = distances[candidate];
-        }
-    }
-    return bestIndex;
-}
-
-vector<int> crossover(const vector<int>& p1, const vector<int>& p2, mt19937& localRng) {
-    uniform_int_distribution<int> cutDist(0, NUM_CITIES - 1);
-    int start = cutDist(localRng), end = cutDist(localRng);
-    if (start > end) swap(start, end);
-    vector<int> child(NUM_CITIES, -1);
-    vector<bool> used(NUM_CITIES, false);
-    for (int i = start; i <= end; i++) { child[i] = p1[i]; used[p1[i]] = true; }
-    int cur = (end + 1) % NUM_CITIES;
-    for (int i = 0; i < NUM_CITIES; i++) {
-        int city = p2[(end + 1 + i) % NUM_CITIES];
-        if (!used[city]) { child[cur] = city; used[city] = true; cur = (cur+1)%NUM_CITIES; }
-    }
-    return child;
-}
-
-void mutate(vector<int>& route, mt19937& localRng) {
-    uniform_real_distribution<double> prob(0.0, 1.0);
-    if (prob(localRng) < MUTATION_RATE) {
-        uniform_int_distribution<int> idx(0, NUM_CITIES - 1);
-        swap(route[idx(localRng)], route[idx(localRng)]);
-    }
-}
-
-int findBestIndex(const vector<double>& distances) {
-    return min_element(distances.begin(), distances.end()) - distances.begin();
-}
-
+// Usage: hybrid_mpi_openmp [sequential time in seconds]
+// With the sequential time measured on the same machine, it also prints speedup and efficiency.
 int main(int argc, char** argv) {
-    MPI_Init(&argc, &argv);
+    int provided; // only the main thread talks to MPI
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
     int rank, size;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
 
-    rng.seed(42 + rank);
-    generateCities();
+    const vector<City> cities = generateCities();
+    const int threads = omp_get_max_threads();
 
-    int localPopSize = GLOBAL_POP_SIZE / size;
-    vector<vector<int>> population = initializePopulation(localPopSize);
-
-    double globalBestDistance = numeric_limits<double>::max();
-    vector<int> globalBestRoute(NUM_CITIES); // Initialize with space to prevent crash
-
-    double commTime = 0.0;
-    double startTime = MPI_Wtime();
-
-    for (int generation = 0; generation < GENERATIONS; generation++) {
-        vector<double> distances = evaluatePopulation(population);
-        int bestIdx = findBestIndex(distances);
-
-        if (distances[bestIdx] < globalBestDistance) {
-            globalBestDistance = distances[bestIdx];
-            globalBestRoute = population[bestIdx];
-        }
-
-        // Migration every MIGRATION_INTERVAL generations
-        if (generation % MIGRATION_INTERVAL == 0 && size > 1) {
-            double commStart = MPI_Wtime();
-            MPI_Bcast(globalBestRoute.data(), NUM_CITIES, MPI_INT, 0, MPI_COMM_WORLD);
-            population[0] = globalBestRoute;
-            commTime += MPI_Wtime() - commStart;
-        }
-
-        // Create new generation
-        int threads = omp_get_max_threads();
-        vector<mt19937> threadRngs(threads);
-        for (int t = 0; t < threads; t++) threadRngs[t].seed(42 + rank + generation * 100 + t);
-
-        vector<vector<int>> newPopulation(localPopSize);
-        newPopulation[0] = population[bestIdx];
-
-        #pragma omp parallel for
-        for (int i = 1; i < localPopSize; i++) {
-            int tid = omp_get_thread_num();
-            int p1 = tournamentSelection(distances, threadRngs[tid]);
-            int p2 = tournamentSelection(distances, threadRngs[tid]);
-            vector<int> child = crossover(population[p1], population[p2], threadRngs[tid]);
-            mutate(child, threadRngs[tid]);
-            newPopulation[i] = child;
-        }
-        population = newPopulation;
-
-        if (rank == 0 && generation % 50 == 0)
-            cout << "Generation " << generation << " | Best Distance = " << globalBestDistance << endl;
+    // One random generator per thread, each with its own seed, kept for the whole run.
+    vector<mt19937> rngs;
+    for (int t = 0; t < threads; t++) {
+        seed_seq seed{42, rank, t};
+        rngs.emplace_back(seed);
     }
 
-    double endTime = MPI_Wtime();
-    MPI_Barrier(MPI_COMM_WORLD); // Synchronize all ranks before printing
+    // Share out the population; the first islands take any remainder.
+    const int islandSize = GLOBAL_POP_SIZE / size + (rank < GLOBAL_POP_SIZE % size ? 1 : 0);
+    Population now(islandSize), next(islandSize);
+    randomize(now, cities, rngs[0]);
+
+    double commTime = 0.0;
+    MPI_Barrier(MPI_COMM_WORLD); // start the clock together
+    const double start = MPI_Wtime();
+
+    for (int generation = 1; generation <= GENERATIONS; generation++) {
+        keepBest(now, next);
+        #pragma omp parallel
+        {
+            mt19937& rng = rngs[omp_get_thread_num()];
+            #pragma omp for schedule(static)
+            for (int i = 1; i < islandSize; i++) breed(now, next, i, cities, rng);
+        }
+        swap(now, next);
+
+        if (size > 1 && generation % MIGRATION_INTERVAL == 0 && generation < GENERATIONS) {
+            double t = MPI_Wtime();
+            migrate(now, cities, rank, size);
+            commTime += MPI_Wtime() - t;
+        }
+    }
+
+    // Find which island has the shortest route, and give that route to everyone.
+    struct { double distance; int rank; } mine = {now.distance[now.best()], rank}, winner;
+    MPI_Allreduce(&mine, &winner, 1, MPI_DOUBLE_INT, MPI_MINLOC, MPI_COMM_WORLD);
+    vector<int> bestRoute(now.route(now.best()), now.route(now.best()) + NUM_CITIES);
+    MPI_Bcast(bestRoute.data(), NUM_CITIES, MPI_INT, winner.rank, MPI_COMM_WORLD);
+
+    // The run is only as fast as its slowest island.
+    double times[2] = {MPI_Wtime() - start, commTime}, slowest[2];
+    MPI_Reduce(times, slowest, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    vector<double> islands(size);
+    MPI_Gather(&mine.distance, 1, MPI_DOUBLE, islands.data(), 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
     if (rank == 0) {
-        double execTime = endTime - startTime;
-        double sequentialTime = 6.86521; // Baseline from your sequential run
-        
-        int totalCores = size * omp_get_max_threads(); 
-        double speedup = sequentialTime / execTime;
-        double efficiency = speedup / totalCores;
-
-        cout << "\n===================================" << endl;
-        cout << "Final Best Distance: " << globalBestDistance << endl;
-        cout << "Execution Time: " << execTime << " seconds" << endl;
-        cout << "Communication Time: " << commTime << " seconds" << endl;
-        cout << "-----------------------------------" << endl;
-        cout << "Speedup: " << speedup << "x" << endl;
-        cout << "Efficiency: " << efficiency * 100 << "%" << endl;
-        cout << "===================================" << endl;
+        cout << "Hybrid Genetic Algorithm for TSP: " << size << " islands x " << threads << " threads" << endl;
+        for (int r = 0; r < size; r++) cout << "Island " << r << " | Best Distance = " << islands[r] << endl;
+        cout << "\nFinal Best Distance: " << winner.distance << " (island " << winner.rank << ")" << endl;
+        bool ok = isValidRoute(bestRoute.data()) && abs(routeDistance(cities, bestRoute.data()) - winner.distance) < 1e-6;
+        cout << "Valid Route: " << (ok ? "yes" : "NO") << endl;
+        cout << "Execution Time: " << slowest[0] << " seconds" << endl;
+        cout << "Communication Time: " << slowest[1] << " seconds (includes waiting for slower islands)" << endl;
+        if (argc > 1) {
+            double speedup = atof(argv[1]) / slowest[0];
+            cout << "Speedup: " << speedup << "x" << endl;
+            cout << "Efficiency: " << 100 * speedup / (size * threads) << "%" << endl;
+        }
     }
 
     MPI_Finalize();
